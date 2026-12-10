@@ -24,7 +24,8 @@ inline bool FileExists (const char* name)
 
 void Configs::refreshConfigs()
 {
-    QLatin1String configSql("SELECT \"vpn-id\", \"vpn-name\", \"vpn-config\", \"vpn-autostart\", \"vpn-state\", \"vpn-last-used\", \"vpn-last-connected\", \"vpn-last-error\", coalesce(\"vpn-user\",\"vpn-password\", 0) AS CREDENTIAL_STATE FROM vpn;");
+    // Status 2 marks a hidden profile whose database row still reserves its ID.
+    QLatin1String configSql("SELECT \"vpn-id\", \"vpn-name\", \"vpn-config\", \"vpn-autostart\", \"vpn-state\", \"vpn-last-used\", \"vpn-last-connected\", \"vpn-last-error\", coalesce(\"vpn-user\",\"vpn-password\", 0) AS CREDENTIAL_STATE FROM vpn WHERE \"vpn-remove-on-start\" IS NOT 2;");
     QScopedPointer<QSqlQuery> configQuery (Database::instance()->openQuery(configSql));
         //
     QString vpnName = "";
@@ -32,7 +33,7 @@ void Configs::refreshConfigs()
     std::vector<int> vpnIds;
 
     while (configQuery->next()) {
-        // OpenVpn Objekt bauen und an die Liste anfügen
+        // OpenVpn Objekt bauen und an die Liste anfÃ¼gen
         int vpnId (configQuery->value(0).toInt());
         auto n = (Crypt::decodeToPlaintext(configQuery->value(1).toString()));
         vpnName = QString::fromUtf8(n.data(), n.size());
@@ -51,9 +52,8 @@ void Configs::refreshConfigs()
             }
         }
 
-        if(!QFile::exists(vpnConfig)){
-            printf("Remove2 Config %s\n", vpnConfig.toLatin1().data());
-            removeFromDatabase(vpnId);
+        // Keep the row so the profile can reappear with the same ID if the file returns.
+        if (!QFile::exists(vpnConfig)) {
             continue;
         }
 
@@ -114,7 +114,7 @@ void Configs::refreshConfigs()
             ConnectionData *obj = entry.second;
 
             if(removedIds.front() == entry.first) {
-                // Objekt löschen
+                // Objekt lÃ¶schen
                 delete obj;
                 obj = 0;
                 // Nun aus der Liste entfernen
@@ -157,6 +157,9 @@ void Configs::addConfigToDatabase(const ConfigData &data)
 
 void Configs::cleanupConfigs()
 {
+    // At startup, change scheduled removal (1) to persistent hiding (2).
+    Database::instance()->execute(QLatin1String(
+        "UPDATE vpn SET \"vpn-remove-on-start\" = 2 WHERE \"vpn-remove-on-start\" = 1;"));
     QLatin1String configSql("SELECT \"vpn-id\", \"vpn-remove-on-start\" FROM vpn;");
     QScopedPointer<QSqlQuery> configQuery (Database::instance()->openQuery(configSql));
         //
@@ -166,13 +169,11 @@ void Configs::cleanupConfigs()
     printf("%s\n", configQuery->lastError().text().toLatin1().data());
 
     while (configQuery->next()) {
-        // OpenVpn Objekt bauen und an die Liste anfügen
+        // OpenVpn Objekt bauen und an die Liste anfÃ¼gen
         int vpnId (configQuery->value(0).toInt());
         bool removeOnStart = configQuery->value(1).toBool();
 
-        if(removeOnStart)
-        {
-            removeFromDatabase(vpnId);
+        if (removeOnStart) {
             continue;
         }
 
@@ -200,7 +201,7 @@ void Configs::cleanupConfigs()
             ConnectionData *obj = entry.second;
 
             if(removedIds.front() == entry.first) {
-                // Objekt löschen
+                // Objekt lÃ¶schen
                 delete obj;
                 obj = 0;
                 // Nun aus der Liste entfernen
@@ -290,7 +291,7 @@ void Configs::findConfigsInDir(const QString &sDir)
 
                 auto configName = fileInfo.fileName().replace(QLatin1String(".ovpn"), QLatin1String(""));
 
-                // Konfiguration der Datenbank hinzufügen
+                // Konfiguration der Datenbank hinzufÃ¼gen
                 QString configDirectory (tempDir.replace("\\", "/") + QLatin1String("/") + fileInfo.fileName());
                 //
                 // On portable mode we need to save only a relative path

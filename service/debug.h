@@ -31,9 +31,9 @@ public:
     //
     // Debug-Modus steuern
     static void enableDebugging (const bool &flag);
-    // Den Pfad für das Debuggen setzen
+    // Den Pfad fï¿½r das Debuggen setzen
     static void setDebugPath (const QString &path);
-    // Neue Kategorie hinzufügen
+    // Neue Kategorie hinzufï¿½gen
     static void addCategory (const QString &cat);
     // Welches Loglevel
     static void setDebugLevel (DebugLevel::Level level);
@@ -48,9 +48,9 @@ public:
 
     // Die eigentliche Logmeldung
     static void log (const QString &message, DebugLevel::Level level=DebugLevel::Comment, const QString &filename=QString(""));
-    // Wrapper für Fehlermeldungen
+    // Wrapper fï¿½r Fehlermeldungen
     static void error (const QString &message, const QString &filename=QString(""));
-    // Wrapper für Funktionen
+    // Wrapper fï¿½r Funktionen
     static void function (const QString &message, const QString &filename=QString(""));    
 
 private:

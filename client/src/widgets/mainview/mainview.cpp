@@ -210,17 +210,21 @@ void MainListView::ContextRemove()
 {
     if(Message::confirm(QObject::tr("Do you really want to delete this config?"), QObject::tr("Please confirm"), true)) {
 
+        int configId (model.GetConnection(this->currentIndex())->GetId());
+
+        // Keep the profile intact unless the helper confirms that its approval was revoked.
+        if (!Checksum::instance()->removeChecksum(configId)) {
+            Message::error(QObject::tr("The profile was not deleted because removal of its checksum approval could not be confirmed. The approval may still exist. UAC may have been cancelled, the helper failed, or the operation timed out."), QObject::tr("Checksum removal"), this);
+            return;
+        }
+
         model.GetConnection(this->currentIndex())->Disconnect();
 
         model.GetConnection(this->currentIndex())->Delete();
 
-        int configId (model.GetConnection(this->currentIndex())->GetId());
         Configs::instance()->removeFromDatabase(configId);
 
         Configs::instance()->refreshConfigs();
-
-        // Remove the checksum of thsi config
-        Checksum::instance()->removeChecksum(configId);
 
         // Load the new connections and get the current state
         model.LoadConnections();

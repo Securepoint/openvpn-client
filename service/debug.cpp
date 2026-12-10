@@ -14,7 +14,7 @@
  *
  * Init:
  *
- *      // Pfad für die Logdatei
+ *      // Pfad fï¿½r die Logdatei
  *      Debug::setDebugPath(QCoreApplication::applicationDirPath());
  *      // Das DebugLevel setzten -> siehe Enum Level im namespace
  *      Debug::setDebugLevel(DebugLevel::Category);
@@ -27,7 +27,7 @@
  *
  * Benutzung:
  *
- *      Hinzufügen von Kategorien:
+ *      Hinzufï¿½gen von Kategorien:
  *          Debug::addCategory(QLatin1String("Name"));
  *      Entfernen einer Kategorie:
  *          Debug::endCategory();
@@ -70,7 +70,7 @@
  *
  * Known Bugs: Keine
  *
- * Änderungen: Keine
+ * ï¿½nderungen: Keine
  *
  *
  */
@@ -85,7 +85,7 @@ QString Debug::debugPath = QString ("");
 // DebugLevel is None
 int Debug::debugLevel = 0;
 
-// Standardmässig wird keine Zeit erfasst
+// Standardmï¿½ssig wird keine Zeit erfasst
 bool Debug::dateTimeEnabled = false;
 bool Debug::mSecsEnabled = false;
 
@@ -104,9 +104,9 @@ void Debug::enableDebugging(const bool &flag)
 
 void Debug::setDebugPath(const QString &path)
 {
-    // Setzt den Pfad für das Debugging alle
+    // Setzt den Pfad fï¿½r das Debugging alle
     // Dateien werden in diesem Verzeichnis abgelegt.
-    // Der Pfad muss für eine ordnungsgemäße Funktion gesetzt sein.
+    // Der Pfad muss fï¿½r eine ordnungsgemï¿½ï¿½e Funktion gesetzt sein.
 
     // Wenn der Pfad leer ist abbrechen
     if (path.isEmpty()) {
@@ -118,7 +118,7 @@ void Debug::setDebugPath(const QString &path)
     // Backslash durch Slash ersetzen
     tmp = tmp.replace("\\", "/");
     // Ist das letzt Zeichen ein "/"
-    // Wenn nicht anfügen
+    // Wenn nicht anfï¿½gen
     if (tmp.right(1) != QLatin1String("/")) {
         tmp += QLatin1String("/");
     }
@@ -128,9 +128,9 @@ void Debug::setDebugPath(const QString &path)
 
 void Debug::addCategory(const QString &cat)
 {
-    // Fügt dem Stack eine Kategorie hinzu
+    // Fï¿½gt dem Stack eine Kategorie hinzu
 
-    // Wenn keine Kategorie übergeben wurde abbrechen
+    // Wenn keine Kategorie ï¿½bergeben wurde abbrechen
     if (cat.isEmpty()) {
         return;
     }
@@ -156,7 +156,7 @@ void Debug::enableDateTime(const bool &flag)
 
 void Debug::enableMSecs(const bool &flag)
 {
-    // Bei gesezter Option werden zusätzlich noch die Millisekunden erfasst
+    // Bei gesezter Option werden zusï¿½tzlich noch die Millisekunden erfasst
     mSecsEnabled = flag;
     // Wenn die Option aktiviert ist, muss auch die DateTime an sein.
     if (flag) {
@@ -179,7 +179,7 @@ void Debug::endCategory()
 
 void Debug::clearCategories()
 {
-    // Löscht die gesamte Kategorienliste
+    // Lï¿½scht die gesamte Kategorienliste
     log (QLatin1String("====================================================================="), DebugLevel::Category);
     log (QLatin1String("All categories now ended."), DebugLevel::Category);
     log (QLatin1String("====================================================================="), DebugLevel::Category);
@@ -191,7 +191,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
     //qDebug() << message;
     // Schreibt die Logmeldung, wenn ein bestimmtes Level gesetzt ist
     if (debugEnabled) {
-        // Level überprüfen
+        // Level ï¿½berprï¿½fen
         // Soll das Datum mit erfasst werden
         QString timeDate ("");
         if (dateTimeEnabled) {
@@ -203,7 +203,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
             timeDate = QDateTime::currentDateTime().toString(dateFormat);
         }
 
-        // Ist der Pfad gefüllt
+        // Ist der Pfad gefï¿½llt
         if (debugPath.isEmpty()) {
             debugPath = QCoreApplication::applicationDirPath();
         }
@@ -223,9 +223,9 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
             fileName = filename;
         }
 
-        // Nun die Einrückrung
+        // Nun die Einrï¿½ckrung
         QString indent;
-        // Die Stackgröße spiegelt die Einrücktiefe wieder
+        // Die Stackgrï¿½ï¿½e spiegelt die Einrï¿½cktiefe wieder
         indent = indent.fill(QChar('\t'), debugCategories.size());
 
         // Das Level herausfinden
@@ -234,7 +234,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
             case DebugLevel::Error:
                 levelName = QLatin1String("Error");
                 if (debugLevel == DebugLevel::Error) {
-                    // Die Einrücktiefe ist 0
+                    // Die Einrï¿½cktiefe ist 0
                     indent.clear();
                 }
                 break;
@@ -261,7 +261,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
                 break;
             default:
                 // Diesen Fall sollte es nicht geben
-                // Da es nur ein Flag für die Ausgabesteuerung ist
+                // Da es nur ein Flag fï¿½r die Ausgabesteuerung ist
                 levelName = QLatin1String("ALL");
         }
 
@@ -272,7 +272,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
 #endif
 
         // Alles bearbeitet, nun den String ausgeben
-        // Datei öffnen
+        // Datei ï¿½ffnen
         QFile debugFile (debugPath + fileName);
         if (debugFile.open(QIODevice::WriteOnly | QIODevice::Append)) {
             // Datei ist offen nun schreiben
@@ -282,7 +282,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
             //SrvCLI::instance()->send(QString(data.toLatin1()), QLatin1String("LOG"));
             // Kurz warten
             debugFile.waitForBytesWritten(1000);
-            // Datei wieder schließen
+            // Datei wieder schlieï¿½en
             debugFile.close();
         }
     }
@@ -290,7 +290,7 @@ void Debug::log(const QString &message, DebugLevel::Level level, const QString &
 
 void Debug::error(const QString &message, const QString &filename)
 {
-    // Wrapper für Fehlermeldungen
+    // Wrapper fï¿½r Fehlermeldungen
     log (QLatin1String("---------------------------------------------------------------------"), DebugLevel::Error, filename);
     log (message, DebugLevel::Error, filename);
     log (QLatin1String("---------------------------------------------------------------------"), DebugLevel::Error, filename);
@@ -298,6 +298,6 @@ void Debug::error(const QString &message, const QString &filename)
 
 void Debug::function(const QString &message, const QString &filename)
 {
-    // Wrapper für Funktionen
+    // Wrapper fï¿½r Funktionen
     log (message, DebugLevel::Function, filename);
 }

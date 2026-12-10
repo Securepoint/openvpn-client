@@ -2,6 +2,22 @@
 #include "sslserver.h"
 #include <QtNetwork/QSslKey>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QTextStream>
+#include <QtSql/QSqlDatabase>
+#include <QtSql/QSqlError>
+#include <QtSql/QSqlQuery>
+#include <QtCore/qt_windows.h>
+#include <sddl.h>
+#include <shlobj.h>
+#include <wincrypt.h>
+#include <wtsapi32.h>
+#include <cstring>
+#include <limits>
 
 #include "debug.h"
 #include "openvpn.h"
@@ -10,8 +26,516 @@
 #include "service.h"
 
 #include <QUuid>
+#include <QtNetwork/QHostAddress>
+#include <QRegularExpression>
+#include <QUrl>
 
 extern bool g_bPortable;
+
+// Remove the machine-wide marker without changing any stored profile checksums.
+static bool clearChecksumInventoryPending()
+{
+    QSettings registry(
+        QSettings::NativeFormat,
+        QSettings::SystemScope,
+        "Securepoint",
+        "SSLVPN");
+
+    registry.remove(QStringLiteral("ChecksumInventoryPending"));
+    registry.sync();
+
+    return registry.status() == QSettings::NoError;
+}
+
+// Select the first logged-on session with this SID. A match does not authenticate the OPEN sender.
+static HANDLE getUserToken(const QString &requestedSid)
+{
+    PSID targetSid = nullptr;
+
+    if (!ConvertStringSidToSidW(
+            reinterpret_cast<LPCWSTR>(requestedSid.utf16()),
+            &targetSid))
+        return nullptr;
+
+    const auto freeSid = qScopeGuard([&] {
+        LocalFree(targetSid);
+    });
+
+    PWTS_SESSION_INFOW sessions = nullptr;
+    DWORD sessionCount = 0;
+
+    if (!WTSEnumerateSessionsW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0, 1, &sessions, &sessionCount))
+        return nullptr;
+
+    const auto freeSessions = qScopeGuard([&] {
+        WTSFreeMemory(sessions);
+    });
+
+    for (DWORD i = 0; i < sessionCount; ++i) {
+        const auto &session = sessions[i];
+
+        if (session.SessionId == 0 || session.State == WTSListen)
+            continue;
+
+        HANDLE token = nullptr;
+
+        if (!WTSQueryUserToken(session.SessionId, &token))
+            continue;
+
+        alignas(TOKEN_USER)
+            BYTE tokenInfo[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+
+        DWORD tokenInfoSize = 0;
+
+        if (GetTokenInformation(token, TokenUser,
+                                tokenInfo, sizeof(tokenInfo),
+                                &tokenInfoSize)) {
+
+            const auto *tokenUser =
+                reinterpret_cast<const TOKEN_USER *>(tokenInfo);
+
+            if (EqualSid(targetSid, tokenUser->User.Sid))
+                return token;
+        }
+
+        CloseHandle(token);
+    }
+
+    return nullptr;
+}
+
+// Resolve Roaming for the selected user, including folder redirection, not for LocalSystem.
+static QString getRoamingAppDataPath(HANDLE userToken)
+{
+    if (!userToken)
+        return {};
+
+    PWSTR path = nullptr;
+
+    const HRESULT result = SHGetKnownFolderPath(
+        FOLDERID_RoamingAppData,
+        KF_FLAG_DONT_VERIFY,
+        userToken,
+        &path
+    );
+
+    QString roamingPath;
+
+    if (SUCCEEDED(result) && path)
+        roamingPath = QString::fromWCharArray(path);
+
+    CoTaskMemFree(path);
+
+    return roamingPath;
+}
+
+// Hash the UTF-8 configuration text in the same format as the stored approval.
+// OPEN supplies the text directly; inventory prepares it from a file first.
+static QString configChecksum(const QString &configContent)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(configContent.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+// The SQLite vpn-config column contains a legacy-encoded path, not the configuration
+// text. Decoding it recovers a path for inventory; it does not make that path trusted.
+static QString decodeProfilePath(const QString &encodedPath)
+{
+    // AES-CBC requires whole blocks. Bound the input and round-trip the hex because
+    // QByteArray::fromHex() otherwise silently skips characters that are not hex digits.
+    constexpr DWORD blockSize = 16;
+    if (encodedPath.isEmpty() || encodedPath.size() > 262144 || encodedPath.size() % (2 * blockSize) != 0)
+        return {};
+    const QByteArray hex = encodedPath.toLatin1();
+    QByteArray data = QByteArray::fromHex(hex);
+    if (data.toHex() != hex.toLower())
+        return {};
+
+    // Use a temporary provider context so inventory never creates a key container.
+    HCRYPTPROV provider = 0;
+    if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
+        return {};
+    const auto releaseProvider = qScopeGuard([&] { CryptReleaseContext(provider, 0); });
+
+    // Match the client's legacy AES-128 key and IV byte for byte. The decoder runs
+    // unattended in the service, so failures return an empty path instead of showing UI.
+    struct {
+        BLOBHEADER header;
+        DWORD keyLength;
+        BYTE key[blockSize];
+    } keyBlob = {{PLAINTEXTKEYBLOB, CUR_BLOB_VERSION, 0, CALG_AES_128}, blockSize, {}};
+    std::memcpy(keyBlob.key, "aes128-cbc-pkcs7", blockSize);
+    const BYTE iv[blockSize + 1] = "mbm<pkms7<sn93<s";
+
+    HCRYPTKEY key = 0;
+    if (!CryptImportKey(provider, reinterpret_cast<const BYTE *>(&keyBlob), sizeof(keyBlob), 0, 0, &key))
+        return {};
+    const auto releaseKey = qScopeGuard([&] { CryptDestroyKey(key); });
+
+    // Mark this as the final block so CryptoAPI removes the padding and reports the
+    // actual UTF-8 path length, rather than the size of the ciphertext buffer.
+    const DWORD mode = CRYPT_MODE_CBC;
+    DWORD length = static_cast<DWORD>(data.size());
+    if (!CryptSetKeyParam(key, KP_MODE, reinterpret_cast<const BYTE *>(&mode), 0)
+        || !CryptSetKeyParam(key, KP_IV, iv, 0)
+        || !CryptDecrypt(key, 0, TRUE, 0, reinterpret_cast<BYTE *>(data.data()), &length))
+        return {};
+    return QString::fromUtf8(data.constData(), static_cast<int>(length));
+}
+
+// Called while impersonating the selected user. An empty result means the file
+// could not be inventoried; it does not mean an empty file was hashed.
+static QString readConfigChecksum(const QString &root, const QString &path)
+{
+    // Check the cleaned path before querying file metadata. Require the directory
+    // separator in the prefix, and reject embedded NULs and alternate data streams.
+    const QString cleanPath = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    const QString prefix = root + QLatin1Char('/');
+    if (root.isEmpty() || path.contains(QChar::Null) || !cleanPath.startsWith(prefix, Qt::CaseInsensitive)
+        || cleanPath.mid(prefix.size()).contains(QLatin1Char(':'))
+        || !cleanPath.endsWith(QStringLiteral(".ovpn"), Qt::CaseInsensitive))
+        return {};
+
+    // Check the resolved path as well, since checking the supplied string alone
+    // cannot detect a file or directory link that points outside the inventory root.
+    const QFileInfo fileInfo(cleanPath);
+    const QString canonicalPath = fileInfo.canonicalFilePath();
+    if (!canonicalPath.startsWith(prefix) || fileInfo.isSymLink() || !fileInfo.isFile())
+        return {};
+
+    // Bound the read before decoding text. Reading one extra byte distinguishes an
+    // exactly 4 MiB file from a file that exceeds the limit, even if it has grown.
+    constexpr qint64 maxConfigSize = 4 * 1024 * 1024;
+    QFile config(canonicalPath);
+
+    if (!config.open(QIODevice::ReadOnly))
+        return {};
+
+    QByteArray data = config.read(maxConfigSize + 1);
+    if (config.error() != QFileDevice::NoError || !config.atEnd() || data.size() > maxConfigSize)
+        return {};
+
+    // Match the client's file-based checksum: trim each line and append LF, regardless
+    // of the file's line endings. An empty file normalizes to a single LF.
+    QTextStream stream(&data, QIODevice::ReadOnly);
+    QString normalized;
+    do {
+        normalized += stream.readLine().trimmed() + QLatin1Char('\n');
+    } while (!stream.atEnd());
+    return configChecksum(normalized);
+}
+
+// Read the profile database and configuration files under the selected user's token.
+// The resulting hashes describe user-writable files and are not administrative approvals.
+bool SslServerConnection::readRoamingInventory(
+    const QString &userSid,
+    QMap<qint32, QString> &checksums)
+{
+    HANDLE userToken = getUserToken(userSid);
+
+    if (!userToken)
+        return false;
+
+    const auto closeToken = qScopeGuard([&] {
+        CloseHandle(userToken);
+    });
+
+    if (!ImpersonateLoggedOnUser(userToken))
+        return false;
+
+    // Restore the service identity before the caller checks HKLM or starts the helper.
+    const auto revertUser = qScopeGuard([] {
+        if (!RevertToSelf())
+            qFatal("Failed to restore service identity.");
+    });
+
+    const QString roamingPath = getRoamingAppDataPath(userToken);
+
+    if (roamingPath.isEmpty())
+        return false;
+
+    const QString roamingRoot = QDir(roamingPath).canonicalPath();
+
+    if (roamingRoot.isEmpty())
+        return false;
+
+    const QDir roaming(roamingRoot);
+    const QDir vpnDir(roaming.filePath(
+        QStringLiteral("Securepoint SSL VPN")));
+    const QDir configDir(vpnDir.filePath(
+        QStringLiteral("config")));
+
+    const QString canonicalRoot = configDir.canonicalPath();
+    const QString configRoot =
+        canonicalRoot == configDir.absolutePath()
+            ? canonicalRoot
+            : QString();
+
+    // Use a private, read-only SQLite connection and keep each profile ID paired with its path.
+    const QString connectionName = QUuid::createUuid().toString();
+
+    const auto removeConnection = qScopeGuard([&] {
+        QSqlDatabase::removeDatabase(connectionName);
+    });
+
+    QSqlDatabase database = QSqlDatabase::addDatabase(
+        QStringLiteral("QSQLITE"), connectionName);
+
+    database.setConnectOptions(
+        QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+
+    database.setDatabaseName(
+        vpnDir.filePath(QStringLiteral("sslvpn.sqlite")));
+
+    if (!database.open())
+        return false;
+
+    QSqlQuery query(database);
+    query.setForwardOnly(true);
+
+    if (!query.exec(QStringLiteral(
+            "SELECT [vpn-id], [vpn-config] "
+            "FROM main.vpn ORDER BY [vpn-id]")))
+        return false;
+
+    QMap<qint32, QString> profileChecksums;
+
+    while (query.next()) {
+        bool valid = false;
+        const qint64 profileId = query.value(0).toLongLong(&valid);
+
+        if (!valid || profileId < 0 ||
+            profileId > (std::numeric_limits<qint32>::max)())
+            continue;
+
+        const QString checksum = readConfigChecksum(
+            configRoot,
+            decodeProfilePath(query.value(1).toString())
+        );
+
+        profileChecksums.insert(
+            static_cast<qint32>(profileId),
+            checksum
+        );
+    }
+
+    if (query.lastError().isValid())
+        return false;
+
+    checksums.swap(profileChecksums);
+
+    return true;
+}
+
+// Check the selected user's stored approvals after the service identity has been restored.
+// An absent or blank checksum counts as missing. Other read errors make the inventory
+// incomplete, so do not publish a partial result. This check never writes an approval.
+bool SslServerConnection::findProfilesMissingChecksums(const QString &userSid, const QList<qint32> &profileIds,
+                                                       QList<qint32> &missingProfileIds)
+{
+    static const QRegularExpression sidPattern(QStringLiteral("\\AS-1-[0-9]+(?:-[0-9]+)+\\z"));
+    if (!sidPattern.match(userSid).hasMatch())
+        return false;
+
+    QList<qint32> missing;
+    for (const qint32 profileId : profileIds) {
+        if (profileId < 0)
+            return false;
+
+        const QString key = QStringLiteral("SOFTWARE\\Securepoint\\SSLVPN\\Users\\%1\\Security\\%2")
+                .arg(userSid).arg(profileId);
+        wchar_t checksum[65] = {};
+        DWORD size = sizeof(checksum);
+        const LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, reinterpret_cast<LPCWSTR>(key.utf16()),
+                                           L"Checksum", RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, checksum, &size);
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+            missing.append(profileId);
+        } else if (status != ERROR_SUCCESS) {
+            return false;
+        } else if (QString::fromWCharArray(checksum).trimmed().isEmpty()) {
+            missing.append(profileId);
+        }
+    }
+
+    missingProfileIds = missing;
+    return true;
+}
+
+// Only an explicit DWORD value of 1 enables the inventory path.
+bool SslServerConnection::isChecksumInventoryPending()
+{
+    DWORD pending = 0;
+    DWORD size = sizeof(pending);
+    const LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Securepoint\\SSLVPN",
+                                       L"ChecksumInventoryPending", RRF_RT_REG_DWORD, nullptr, &pending, &size);
+    return status == ERROR_SUCCESS && size == sizeof(pending) && pending == 1;
+}
+
+// Return observed hashes for readable profiles that lack a stored checksum.
+// These hashes describe the files on disk and are not approvals.
+QMap<qint32, QString> SslServerConnection::collectMissingChecksums(
+    const QString &inventorySid)
+{
+    QMap<qint32, QString> checksums;
+
+    if (!readRoamingInventory(inventorySid, checksums))
+        return {};
+
+    QList<qint32> missingProfileIds;
+
+    if (!findProfilesMissingChecksums(
+            inventorySid, checksums.keys(), missingProfileIds))
+        return {};
+
+    QMap<qint32, QString> missingChecksums;
+
+    for (const qint32 profileId : missingProfileIds) {
+        const QString checksum = checksums.value(profileId);
+
+        // A missing stored checksum is not a candidate if the file could not be read.
+        if (!checksum.isEmpty())
+            missingChecksums.insert(profileId, checksum);
+    }
+
+    return missingChecksums;
+}
+
+// This path passes observed hashes to a privileged writer. A missing value is not proof
+// of approval, and the registry value can change between collection and the helper write.
+void SslServerConnection::initMissingChecksums(const QString &inventorySid)
+{
+    constexpr int initTimeoutMs = 30000;
+    QElapsedTimer timer;
+    timer.start();
+
+    const auto checksums = collectMissingChecksums(inventorySid);
+
+    // An empty result can mean there is no work or that inventory failed. Leave the marker set.
+    if (checksums.isEmpty()){return;}
+
+    // Use the helper installed next to the service, not an executable found on PATH.
+    const QDir applicationDir(QCoreApplication::applicationDirPath());
+    const QString helperPath = applicationDir.filePath(QStringLiteral("Checksum.exe"));
+
+    // Include inventory collection time in the shared wait budget.
+    // Blocking file operations cannot be interrupted by this timer.
+    for (auto entry = checksums.cbegin(); entry != checksums.cend(); ++entry) {
+        const qint64 remainingMs = initTimeoutMs - timer.elapsed();
+        if (remainingMs <= 0) {
+            Debug::log(QStringLiteral("Checksum inventory: time limit reached."));
+            return;
+        }
+
+        // The helper writes one profile per call.
+        QProcess init;
+        init.setWorkingDirectory(applicationDir.absolutePath());
+        init.start(helperPath, 
+            {
+            QStringLiteral("-init-checksum-inventory"), inventorySid,
+              QString::number(entry.key()), entry.value()});
+
+        // Leave the marker set on failure. Earlier successful writes are not rolled back.
+        if (!init.waitForFinished(static_cast<int>(remainingMs))
+            || init.exitStatus() != QProcess::NormalExit || init.exitCode() != 0) {
+            if (init.state() != QProcess::NotRunning)
+                init.kill();
+            Debug::log(QStringLiteral("Checksum inventory: failed for profile ID %1.").arg(entry.key()));
+            return;
+        }
+        // Forward helper stdout to the service log; empty output is not a success message.
+        Debug::log(QString::fromLatin1(init.readAllStandardOutput()).trimmed());
+    }
+
+    // All collected candidates for this SID succeeded, but other users and unreadable
+    // profiles were not covered. The marker being removed is machine-wide.
+    if (!clearChecksumInventoryPending()) 
+    {
+        Debug::log(QStringLiteral(
+            "Failed to clear checksum inventory flag."));
+    }
+}
+
+// Validates a proxy host (IPv4, IPv6 or host name) to prevent OpenVPN argument injection.
+// On success the normalized value is written to *normalized.
+static bool validHostOrIp(const QString &input, QString *normalized)
+{
+    // Reject empty input and leading/trailing whitespace.
+    if (!normalized || input.isEmpty() || input != input.trimmed())
+        return false;
+
+    for (QChar c : input) {
+        // Whitespace and control characters would split or break the command line.
+        if (c.isSpace() || c.unicode() < 0x20 || c.unicode() == 0x7f)
+            return false;
+        // Reject bracketed IPv6 ("[::1]") and IPv6 zone IDs ("fe80::1%eth0").
+        if (c == QLatin1Char('[') || c == QLatin1Char(']') || c == QLatin1Char('%'))
+            return false;
+    }
+
+    // Accept a fully qualified name with trailing dot ("proxy.example.com.") by dropping the dot.
+    QString host = input;
+    if (host.endsWith(QLatin1Char('.')))
+        host.chop(1);
+
+    // First try to parse the input as an IP address.
+    QHostAddress ip;
+    if (ip.setAddress(host)) {
+        // Only the canonical dotted quad a.b.c.d is accepted; short forms like "127.1" or "8080" are rejected.
+        if (ip.protocol() == QAbstractSocket::IPv4Protocol && ip.toString() != host)
+            return false;
+        *normalized = ip.toString();
+        return true;
+    }
+
+    // Otherwise treat it as a host name; convert IDN (e.g. umlauts) to ASCII punycode. Max. length is 253 (RFC 1035).
+    const QByteArray ace = QUrl::toAce(host);
+    if (ace.isEmpty() || ace.size() > 253)
+        return false;
+
+    // RFC 952/1123 host names: letters, digits and '-' only; '_' is intentionally rejected.
+    static const QRegularExpression label(
+        QStringLiteral("\\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\z"));
+    static const QRegularExpression numericOnly(QStringLiteral("\\A[0-9]+\\z"));
+
+    // Each label must be 1-63 chars and must not start or end with '-' (blocks "--option" injection).
+    const QList<QByteArray> parts = ace.split('.');
+    for (const QByteArray &part : parts) {
+        if (part.size() > 63 || !label.match(QString::fromLatin1(part)).hasMatch())
+            return false;
+    }
+
+    // An all-numeric last label is no valid host name (e.g. "127.1" or "8080" not parsed as IPv4).
+    if (numericOnly.match(QString::fromLatin1(parts.last())).hasMatch())
+        return false;
+
+    *normalized = QString::fromLatin1(ace);
+    return true;
+}
+
+// Validates a proxy port: ASCII digits only, range 1-65535.
+// On success the normalized value (e.g. "08080" -> "8080") is written to *normalized.
+static bool validPort(const QString &input, QString *normalized)
+{
+    // Reject empty input and leading/trailing whitespace.
+    if (!normalized || input.isEmpty() || input != input.trimmed())
+        return false;
+
+    // Only ASCII digits; rejects signs, spaces and non-ASCII digits.
+    for (QChar c : input) {
+        if (!c.isDigit() || c.unicode() > 0x7f)
+            return false;
+    }
+
+    bool ok = false;
+    const uint port = input.toUInt(&ok);
+    if (!ok || port < 1 || port > 65535)
+        return false;
+
+    // Store the number itself, never the raw input.
+    *normalized = QString::number(port);
+    return true;
+}
 
 // We need in the next 10000 years no new one ;D
 quint64 SslServerConnection::internalId = 0;
@@ -279,6 +803,32 @@ void SslServerConnection::slotStartRead()
                 this->removeItemFromList(item->id());
             }
 
+            // Only "--http-proxy|--socks-proxy <host> <port>" is allowed; the string is rebuilt from validated values.
+            // Never pass the raw client string on: it ends up in the openvpn.exe command line (run as SYSTEM).
+            QString proxyString;
+            {
+                const QString proxyArgs = fields.at(6);
+                // No proxy is fine, openvpn then connects directly
+                if (!proxyArgs.isEmpty()) {
+                    // Exactly 3 parts: option, host, port
+                    const QStringList parts = proxyArgs.split(QLatin1Char(' '));
+                    QString host;
+                    QString port;
+                    // Reject on wrong part count, unknown option, invalid host or invalid port
+                    if (parts.size() != 3
+                        || (parts.at(0) != QLatin1String("--http-proxy") && parts.at(0) != QLatin1String("--socks-proxy"))
+                        || !validHostOrIp(parts.at(1), &host)
+                        || !validPort(parts.at(2), &port)) {
+                        _srvCLI->send(QString("%1;Invalid proxy settings, rejecting connect request!\n")
+                                                .arg(configId), QLatin1String("ERROR"));
+                        return;
+                    }
+
+                    // Use the normalized host and port, not the original input
+                    proxyString = QStringList({parts.at(0), host, port}).join(QLatin1Char(' '));
+                }
+            }
+
             Debug::log(QLatin1String("Build new object"));
 
             if (!g_bPortable) {
@@ -296,32 +846,26 @@ void SslServerConnection::slotStartRead()
                     return;
                 }
 
-                // Create hash of the config content
-                QString hashOfContent(QCryptographicHash::hash(configContent.toUtf8(), QCryptographicHash::Sha256).toHex());
-
-                // Now check if its the same like in the registry
-                // If no hash is found, set this hash as new one
+                // Read the stored checksum before considering inventory.
                 QSettings registry(QSettings::NativeFormat, QSettings::SystemScope, "Securepoint", "SSLVPN");
-
                 QString registryHash = registry.value(QString("Users/%1/Security/%2/Checksum").arg(userSID).arg(configId)).toString();
-                // Do we got an hash?
                 if(registryHash.simplified().isEmpty()) {
-                // Checksum is no longer written by the service.
-                // It is set directly by Checksum.exe.
-
-                /*
-                    registry.setValue(QString("Users/%1/Security/%2/Checksum").arg(userSID).arg(configId), hashOfContent);
-                    // Write a log message to notify the user
-                    _srvCLI->send(QString("%1;Set new checksum %2 of %3 for user %4[%5]\n")
-                                            .arg(configId)
-                                            .arg(hashOfContent)
-                                            .arg(configFullPath)
-                                            .arg(username)
-                                            .arg(userSID), QLatin1String("LOG"));
-                */
-
-                } else {
+                    // The marker permits inventory for missing checksums, not mismatches.
+                    if (isChecksumInventoryPending()) {
+                        initMissingChecksums(userSID);
+                        // The helper may have written this value; the comparison below does not distinguish its source.
+                        registryHash = registry.value(QString("Users/%1/Security/%2/Checksum").arg(userSID).arg(configId)).toString();
+                    }
+                    else {
+                        // Without the marker, reject a missing checksum without running inventory.
+                        _srvCLI->send(QString("%1;No stored checksum found, rejecting connect request! %2\n")
+                                                .arg(configId)
+                                                .arg(configFullPath), QLatin1String("ERROR"));
+                        return;
+                    }
+                } //else {
                     // We got a checksum, both must be equal!
+                    const QString hashOfContent = configChecksum(configContent);
                     if (registryHash != hashOfContent) {
                         // Thats really bad stuff
                         _srvCLI->send(QString("%1;Checksum error, rejecting connect request! %2 Getting %3 expecting %4.\n")
@@ -337,7 +881,7 @@ void SslServerConnection::slotStartRead()
                     _srvCLI->send(QString("%1;Checksum %2 is okay\n")
                                             .arg(configId)
                                             .arg(hashOfContent), QLatin1String("LOG"));
-                }
+                //}
 
                 // Now read the config, rewrite the ca, cert, key,auth file paths and write it to a save space in %Programms%
                 // This flag controls the connection reject if an invalid script security is detected
@@ -467,7 +1011,7 @@ void SslServerConnection::slotStartRead()
             sslVpn->setConfigPath(configPath);
             sslVpn->setConfigName(configName);
             sslVpn->setUseInteract(fields.at(5));
-            sslVpn->setProxyString(fields.at(6));
+            sslVpn->setProxyString(proxyString);
             sslVpn->setId(configId);
             sslVpn->setUserVaultDirName(usersVaultDirName);
             sslVpn->setVaultDirName(allVaultsPath);
@@ -830,121 +1374,17 @@ void SslServerConnection::slotStartRead()
         // Checksum writing moved to Checksum.exe.
         // The service must no longer write checksums.
         //
-
-        /*
-        // ID, Path, Content as Base64
-        QStringList fields (params.split(";"));
-        if (fields.size() == 6) {
-            // ID, Username, SID, Path, Content as Base64, isPortable
-            int configId (fields.at(0).toInt());
-            QString username (fields.at(1));
-            QString userSID (fields.at(2));
-            QString configPath (fields.at(3));
-            QString configContent (fields.at(4));
-
-            // In Portable mode we are always run in admin context otherwise
-            // netherthanless it doesn't matter who we are,
-            // because we are running in user context
-            if (g_bPortable) {
-                return;
-            }
-
-            // Now write this hash into the registry
-            // We write in HKLM due to protect the checksum of manipulation.
-
-            QSettings registry(QSettings::NativeFormat, QSettings::SystemScope, "Securepoint", "SSLVPN");
-            registry.setValue(QString("Users/%1/Security/%2/Checksum").arg(userSID).arg(configId), configContent);
-
-            // Write a log message to notify the user
-            _srvCLI->send(QString("%1;Write checksum %2 of %3 for user %4[%5]\n")
-                                    .arg(configId)
-                                    .arg(configContent)
-                                    .arg(configPath)
-                                    .arg(username)
-                                    .arg(userSID), QLatin1String("LOG")); 
-        }
-        */
     } else if (command == QLatin1String("CHECKSUM")) {
         //
         // Create a checksum of the configuration and store it into the registry
         // Checksum creation/writing moved to Checksum.exe.
         // The service must no longer write checksums.
         //
-
-        /*
-        // ID, Path, Content as Base64
-        QStringList fields (params.split(";"));
-        if (fields.size() == 6) {
-            // ID, Username, SID, Path, Content as Base64, isPortable
-            int configId (fields.at(0).toInt());
-            QString username (fields.at(1));
-            QString userSID (fields.at(2));
-            QString configPath (fields.at(3));
-            QString configContent (QByteArray::fromBase64(fields.at(4).toUtf8()));
-
-            // In Portable mode we are always run in admin context otherwise
-            // netherthanless it doesn't matter who we are,
-            // because we are running in user context
-            if (g_bPortable) {
-                return;
-            }
-
-            // Create hash of the config content
-            QString hashOfContent(QCryptographicHash::hash(configContent.toUtf8(), QCryptographicHash::Sha256).toHex());
-
-            // Now write this hash into the registry
-            // We write in HKLM due to protect the checksum of manipulation.
-
-            QSettings registry(QSettings::NativeFormat, QSettings::SystemScope, "Securepoint", "SSLVPN");
-            registry.setValue(QString("Users/%1/Security/%2/Checksum").arg(userSID).arg(configId), hashOfContent);
-
-            // Write a log message to notify the user
-            _srvCLI->send(QString("%1;Create checksum %2 of %3 for user %4[%5]\n")
-                                    .arg(configId)
-                                    .arg(hashOfContent)
-                                    .arg(configPath)
-                                    .arg(username)
-                                    .arg(userSID), QLatin1String("LOG"));
-            
-        }
-        */
     } else if (command == QLatin1String("REMOVE_CHECKSUM")) {
         //
-        // Remove the checksum of the configuration from the registry
+        // Removing checksums requires admin rights, so it is done by Checksum.exe (-remove).
+        // The service only verifies the client signature, not the admin rights of its user, so it ignores this command.
         //
-
-        // ID, Path, Content as Base64
-        QStringList fields (params.split(";"));
-        if (fields.size() == 4) {
-            // ID, Username, SID, isPortable
-            int configId (fields.at(0).toInt());
-            QString username (fields.at(1));
-            QString userSID (fields.at(2));
-
-            // In Portable mode we are always run in admin context otherwise
-            // netherthanless it doesn't matter who we are,
-            // because we are running in user context
-            if (g_bPortable) {
-                return;
-            }
-
-            {
-                QSettings registryConfig(QSettings::NativeFormat, QSettings::SystemScope, "Securepoint", "SSLVPN");
-                registryConfig.remove(QString("Users/%1/Security/%2").arg(userSID).arg(configId));
-            }
-
-            // Check if we need to remove the userkey, too
-            QSettings registryUser(QSettings::NativeFormat, QSettings::SystemScope, "Securepoint", "SSLVPN");
-            // Start a group and count the sub keys
-            registryUser.beginGroup(QString("Users/%1").arg(userSID));
-            QStringList keys = registryUser.allKeys();
-            registryUser.endGroup();
-            //
-            if(keys.size() == 0) {
-                // No more checksum available for this user, remove the entry
-                registryUser.remove(QString("Users/%1").arg(userSID));
-            }
-        }
     } else {
         // unknown command error
         Debug::error(QLatin1String("Unknown command: ") + command + QLatin1String(" - P: ") + params);

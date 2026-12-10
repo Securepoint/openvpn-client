@@ -42,13 +42,14 @@ void Checksum::createNewChecksum(const QString &content, qint32 configId, const 
                                   .arg(hashOfContent)
                                   .arg((g_bPortable ? " -portable" : ""))
                                   ).toStdWString();
+    std::wstring dir = qApp->applicationDirPath().toStdWString();
 
     SHELLEXECUTEINFOW ShExecInfo = { 0 };
     ShExecInfo.cbSize = sizeof(ShExecInfo);
     ShExecInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
     ShExecInfo.lpFile = L"checksum.exe";
     ShExecInfo.lpParameters = params.c_str();
-    ShExecInfo.lpDirectory = qApp->applicationDirPath().toStdWString().c_str();
+    ShExecInfo.lpDirectory = dir.c_str();
     ShExecInfo.nShow = SW_SHOW;
 
     if (!ShellExecuteExW(&ShExecInfo)){
@@ -67,20 +68,60 @@ void Checksum::createNewChecksumFromFile(qint32 configId, const QString &configP
     this->createNewChecksum(this->base64OfFileContent(configId, configPath), configId, configPath);
 }
 
-void Checksum::removeChecksum(qint32 configId)
+bool Checksum::removeChecksum(qint32 configId)
 {
     if (g_bPortable) {
-        return;
+        // Portable mode does not store a machine-wide checksum, so there is nothing to revoke.
+        return true;
     }
 
-    // Now remove the checksum of the config
-    QString commandArgss = QString ("%1;%2;%3;%4")
-                            .arg(configId)
-                            .arg(UserInfo::instance()->currentLogonUser())
-                            .arg(UserInfo::instance()->currentLogonSID())
-                            .arg((g_bPortable ? "1" : "0"));
+    // Removal needs admin rights: checksum.exe requires elevation (UAC)
+    // Only SID and ID are needed; a user name must not become helper options.
+    std::wstring params = QString("-remove -id %1 -sid %2")
+                                  .arg(configId)
+                                  .arg(UserInfo::instance()->currentLogonSID())
+                                  .toStdWString();
+    // Must stay alive until ShellExecuteExW returns (lpDirectory only stores a pointer)
+    std::wstring dir = qApp->applicationDirPath().toStdWString();
+    std::wstring helperPath = (qApp->applicationDirPath() + "/checksum.exe").toStdWString();
 
-    SrvCLI::instance()->send(QLatin1String("REMOVE_CHECKSUM"), commandArgss);
+    SHELLEXECUTEINFOW ShExecInfo = { 0 };
+    ShExecInfo.cbSize = sizeof(ShExecInfo);
+    // We need the process handle to wait for the end of checksum.exe
+    ShExecInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
+    ShExecInfo.lpFile = helperPath.c_str();
+    ShExecInfo.lpParameters = params.c_str();
+    ShExecInfo.lpDirectory = dir.c_str();
+    ShExecInfo.nShow = SW_SHOW;
+
+    // A successful launch does not confirm deletion; UAC cancellation also fails here.
+    if (!ShellExecuteExW(&ShExecInfo)) {
+        const DWORD error = GetLastError();
+        ServiceLogData::instance()->append(configId, QString("Failed to start checksum removal (Windows error %1).\n").arg(error));
+        return false;
+    }
+
+    // Without a process handle, the helper's result cannot be verified.
+    if (!ShExecInfo.hProcess) {
+        ServiceLogData::instance()->append(configId, QString("Checksum removal returned no process handle.\n"));
+        return false;
+    }
+
+    // A timeout leaves the helper running; its final result is then unknown.
+    const DWORD waitResult = WaitForSingleObject(ShExecInfo.hProcess, 30000);
+    DWORD exitCode = 1;
+    const bool exitCodeAvailable = waitResult == WAIT_OBJECT_0
+                                  && GetExitCodeProcess(ShExecInfo.hProcess, &exitCode);
+    CloseHandle(ShExecInfo.hProcess);
+
+    // Exit code 0 is the helper's success contract; termination alone is insufficient.
+    if (!exitCodeAvailable || exitCode != 0) {
+        ServiceLogData::instance()->append(configId, QString("Checksum removal failed (wait result %1, exit code available %2, exit code %3).\n")
+                                          .arg(waitResult).arg(exitCodeAvailable).arg(exitCode));
+        return false;
+    }
+
+    return true;
 }
 
 QString Checksum::base64OfContent(const QStringList &content)

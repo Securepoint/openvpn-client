@@ -1,6 +1,7 @@
 #ifndef SSLSERVERCONNECTION_H
 #define SSLSERVERCONNECTION_H
 
+#include <QMap>
 #include <QtWidgets/QMainWindow>
 #include <QtWidgets/QSystemTrayIcon>
 #include <QtCore/QEvent>
@@ -58,6 +59,16 @@ public slots:
     void recDig (int id);
 
 private:
+    bool readRoamingInventory(
+        const QString &userSid,
+        QMap<qint32, QString> &checksums);
+    static bool findProfilesMissingChecksums(const QString &userSid, const QList<qint32> &profileIds,
+                                             QList<qint32> &missingProfileIds);
+    static bool isChecksumInventoryPending();
+    QMap<qint32, QString> collectMissingChecksums(
+        const QString &inventorySid);
+    void initMissingChecksums(const QString &inventorySid);
+
     qint64 blockSize;
     QSslSocket *socket;
     quint32 id;

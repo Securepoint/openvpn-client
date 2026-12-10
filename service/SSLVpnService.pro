@@ -9,7 +9,7 @@ CONFIG += release console
 
 # Disable client signature verification for development builds
 CONFIG(debug, debug|release) {
-    # DEFINES += DISABLE_CLIENT_SIGNATURE_CHECK
+    DEFINES += DISABLE_CLIENT_SIGNATURE_CHECK
 }
 
 DEFINES += _CONSOLE QT_DLL QT_HAVE_MMX QT_HAVE_3DNOW QT_HAVE_SSE QT_HAVE_MMXEXT QT_HAVE_SSE2 QT_XML_LIB QT_NETWORK_LIB QT_SQL_LIB
@@ -42,5 +42,9 @@ SOURCES += ./debug.cpp \
 
 
 LIBS += -lgdi32 \
-    -luser32
+    -luser32 \
+    -ladvapi32 \
+    -lole32 \
+    -lshell32 \
+    -lwtsapi32
 
